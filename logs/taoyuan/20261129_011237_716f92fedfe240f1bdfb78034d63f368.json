@@ -1,0 +1,1 @@
+{"collected_at": "2026-11-29T01:12:37.881850+08:00", "event": "collection_complete", "github_run_attempt": "1", "github_run_id": "46169209528", "run_id": "8b21d61246524f06ad19fcb45f5968c9", "snapshots": ["raw/taoyuan/a_flight_20261129_011237.txt.gz"], "source": "taoyuan", "trigger_source": "cron-job.org"}

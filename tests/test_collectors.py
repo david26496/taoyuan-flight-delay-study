@@ -123,8 +123,8 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(network.call_count,2)
         p=self.root/f'raw/taoyuan/a_flight_{AT:%Y%m%d_%H%M%S}.txt.gz'
         self.assertEqual(gzip.decompress(p.read_bytes()),FEED)
-        attempts=[r for r in self.records() if r['event']=='http_attempt']
-        self.assertEqual([a['error'] for a in attempts],['empty HTTP response',None])
+        attempts=sorted((r for r in self.records() if r['event']=='http_attempt'),key=lambda r:r['attempt'])
+        self.assertEqual([(a['attempt'],a['error']) for a in attempts],[(1,'empty HTTP response'),(2,None)])
 
     def test_content_length_mismatch_and_compression(self):
         with patch.object(common.OPENER,'open',return_value=response(headers={'Content-Length':'999'})) as network:

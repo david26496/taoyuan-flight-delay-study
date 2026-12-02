@@ -117,6 +117,15 @@ class CollectionTests(unittest.TestCase):
             common.request_bytes(taoyuan.SOURCE_URL,common.RunLog('taoyuan'))
         self.assertEqual(network.call_count,2)
 
+    def test_empty_response_is_retried_and_recovers(self):
+        with patch.object(common.OPENER,'open',side_effect=[response(b''),response()]) as network:
+            self.assertEqual(common.run_collector('taoyuan',taoyuan.collect),0)
+        self.assertEqual(network.call_count,2)
+        p=self.root/f'raw/taoyuan/a_flight_{AT:%Y%m%d_%H%M%S}.txt.gz'
+        self.assertEqual(gzip.decompress(p.read_bytes()),FEED)
+        attempts=[r for r in self.records() if r['event']=='http_attempt']
+        self.assertEqual([a['error'] for a in attempts],['empty HTTP response',None])
+
     def test_content_length_mismatch_and_compression(self):
         with patch.object(common.OPENER,'open',return_value=response(headers={'Content-Length':'999'})) as network:
             with self.assertRaises(common.CollectionError):common.request_bytes(taoyuan.SOURCE_URL,common.RunLog('taoyuan'))

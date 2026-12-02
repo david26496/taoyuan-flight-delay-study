@@ -108,7 +108,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(NoRedirect())
 
 
-def request_bytes(url, log, *, data=None, headers=None, sensitive=False, enforce_window=True):
+def request_bytes(url, log, *, data=None, headers=None, sensitive=False, enforce_window=True, validator=None):
     request_headers = {"User-Agent": "tpe-arrival-research/1.0",
                        "Accept-Encoding": "identity", **(headers or {})}
     for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -117,6 +117,7 @@ def request_bytes(url, log, *, data=None, headers=None, sensitive=False, enforce
         started = now().isoformat()
         status, body, response_headers, error = None, None, {}, None
         transport_error = False
+        validation_failed = False
         try:
             request = urllib.request.Request(url, data=data, headers=request_headers)
             with OPENER.open(request, timeout=TIMEOUT) as response:
@@ -151,6 +152,12 @@ def request_bytes(url, log, *, data=None, headers=None, sensitive=False, enforce
             length = normalized.get("content-length")
             if length is not None and (not length.isdigit() or int(length) != len(body)):
                 error = "content-length mismatch"
+            elif validator is not None and normalized.get("content-encoding", "identity").lower() in ("", "identity"):
+                try:
+                    validator(body, normalized)
+                except CollectionError as exc:
+                    error = str(exc)
+                    validation_failed = True
         log.emit("http_attempt", source_url=url, request_started_at=started,
                  http_status=status, attempt=attempt,
                  response_size=len(body) if body is not None else None,
@@ -164,8 +171,11 @@ def request_bytes(url, log, *, data=None, headers=None, sensitive=False, enforce
             if normalized.get("content-encoding", "identity").lower() not in ("", "identity"):
                 raise CollectionError("unexpected compression despite Accept-Encoding: identity")
             return body, normalized
-        retryable = transport_error or status in RETRY_STATUSES or error == "content-length mismatch"
+        retryable = (transport_error or status in RETRY_STATUSES
+                     or error == "content-length mismatch" or validation_failed)
         if not retryable or attempt == MAX_ATTEMPTS:
+            if validation_failed:
+                raise CollectionError(error)
             raise CollectionError(f"HTTP request failed: status={status}, error={error}")
         delay = 2 ** attempt  # 2, 4, 8 seconds; no unbounded retry
         retry_after = normalized.get("retry-after", "")

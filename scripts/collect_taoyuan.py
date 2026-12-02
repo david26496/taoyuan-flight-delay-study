@@ -20,8 +20,7 @@ def validate(body, headers):
 
 
 def collect(log):
-    body, headers = request_bytes(SOURCE_URL, log, enforce_window=False)
-    validate(body, headers)
+    body, headers = request_bytes(SOURCE_URL, log, enforce_window=False, validator=validate)
     compressed = gzip.compress(body, mtime=0)
     path, collected_at = save_snapshot("taoyuan", "a_flight", "txt.gz", compressed, enforce_window=False)
     log.snapshots.append(path)

@@ -1,14 +1,18 @@
 """Archive the airport's complete legacy feed without decoding it."""
+import argparse
 import gzip
 import hashlib
 import re
 import sys
+import time
+import collection_common as common
 from collection_common import (
     CollectionError, reject_empty_or_html,
     request_bytes, run_collector, save_snapshot,
 )
 
 SOURCE_URL = "https://www.taoyuan-airport.com/uploads/flightx/a_flight_v4.txt"
+RECOVERY_MINUTES = (30, 45)
 
 
 def validate(body, headers):
@@ -19,8 +23,46 @@ def validate(body, headers):
         raise CollectionError("unexpected a_flight_v4 record structure")
 
 
-def collect(log):
-    body, headers = request_bytes(SOURCE_URL, log, enforce_window=False, validator=validate)
+def fetch(log):
+    return request_bytes(SOURCE_URL, log, enforce_window=False, validator=validate)[0]
+
+
+def with_hourly_recovery(log, hour):
+    try:
+        return fetch(log)
+    except CollectionError as exc:
+        if str(exc) != "empty HTTP response":
+            raise
+        last_error = exc
+
+    for minute in RECOVERY_MINUTES:
+        target = hour.replace(minute=minute)
+        delay = (target - common.now()).total_seconds()
+        if delay <= 0:
+            continue
+        log.emit("flight_recovery_wait", retry_at=target.isoformat(),
+                 reason="empty HTTP response")
+        time.sleep(delay)
+        started = common.now()
+        if started.replace(minute=0, second=0, microsecond=0) != hour:
+            break
+        log.emit("flight_recovery_attempt", retry_at=target.isoformat())
+        try:
+            body = fetch(log)
+        except CollectionError as exc:
+            if str(exc) != "empty HTTP response":
+                raise
+            last_error = exc
+        else:
+            if common.now().replace(minute=0, second=0, microsecond=0) != hour:
+                raise CollectionError("same-hour flight recovery expired before save")
+            return body
+    raise last_error
+
+
+def collect(log, *, recover_empty=False):
+    hour = common.now().replace(minute=0, second=0, microsecond=0) if recover_empty else None
+    body = with_hourly_recovery(log, hour) if hour is not None else fetch(log)
     compressed = gzip.compress(body, mtime=0)
     path, collected_at = save_snapshot("taoyuan", "a_flight", "txt.gz", compressed, enforce_window=False)
     log.snapshots.append(path)
@@ -32,4 +74,9 @@ def collect(log):
 
 
 if __name__ == "__main__":
-    sys.exit(run_collector("taoyuan", collect, enforce_window=False))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--recover-empty", action="store_true",
+                        help="Retry an exhausted empty response at :30 and :45 in the same hour")
+    args = parser.parse_args()
+    sys.exit(run_collector("taoyuan", lambda log: collect(log, recover_empty=args.recover_empty),
+                           enforce_window=False))

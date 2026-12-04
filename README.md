@@ -6,7 +6,7 @@
 
 ## 持續採集
 
-由 GitHub Actions 持續收集 **桃園航班 raw（A+D）＋[航班運量整點人數預報表](https://www.taoyuanairport.com.tw/flightforecast)**。排程採台北時間，預報表每小時 :12，航班快照每日 00:12、06:12、12:12、18:12。兩個來源的採集皆無固定截止日。TDX Arrival / Departure 已於 2026-10-28 停用，歷史 raw/log 保留。
+由 GitHub Actions 持續收集 **桃園航班 raw（A+D）＋[航班運量整點人數預報表](https://www.taoyuanairport.com.tw/flightforecast)**。兩者皆由主排程於每小時 :12（台北時間）收集；若航班來源短重試後仍回空，會在同一小時的 :30、:45 再試，成功即停止。兩個來源的採集皆無固定截止日。TDX Arrival / Departure 已於 2026-10-28 停用，歷史 raw/log 保留。
 
 預報表保存官方 XLS/ODS 的每日初版與更新版，內容相同不重複存檔。表中人次為官方預報。設定、保存路徑與驗證見 [預報表收集說明](docs/flightforecast-collection.md)。下方兩輪研究的日期與排程為歷史紀錄。後續快照用實際採集時間命名，研究納入的時間範圍依各研究版本決定。
 

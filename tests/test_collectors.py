@@ -126,6 +126,57 @@ class CollectionTests(unittest.TestCase):
         attempts=sorted((r for r in self.records() if r['event']=='http_attempt'),key=lambda r:r['attempt'])
         self.assertEqual([(a['attempt'],a['error']) for a in attempts],[(1,'empty HTTP response'),(2,None)])
 
+    def run_flight_recovery_cli(self, responses, *, oversleep=0, minute=12):
+        start = AT.replace(minute=minute)
+        self.clock.return_value = start
+        waits = []
+
+        def sleep(seconds):
+            if seconds >= 60:
+                waits.append(seconds)
+            self.clock.return_value += timedelta(seconds=seconds + (oversleep if seconds >= 60 else 0))
+
+        with patch.object(common.time, 'sleep', side_effect=sleep), \
+             patch.object(common.OPENER, 'open', side_effect=responses) as network, \
+             patch.object(sys, 'argv', [taoyuan.__file__, '--recover-empty']), \
+             self.assertRaises(SystemExit) as exit:
+            runpy.run_path(taoyuan.__file__, run_name='__main__')
+        return exit.exception.code, network.call_count, waits
+
+    def test_hourly_recovery_waits_until_30_then_stops_after_success(self):
+        rc, attempts, waits = self.run_flight_recovery_cli([response(b'')] * 4 + [response()])
+        self.assertEqual((rc, attempts, waits), (0, 5, [18 * 60 - 14]))
+        files = list(self.root.glob('raw/taoyuan/*.txt.gz'))
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].name.endswith('3000.txt.gz'))
+        self.assertEqual(gzip.decompress(files[0].read_bytes()), FEED)
+        self.assertEqual(sum(r['event'] == 'collection_complete' for r in self.records()), 1)
+
+    def test_hourly_recovery_covers_second_slot_and_preserves_final_failure(self):
+        rc, attempts, waits = self.run_flight_recovery_cli([response(b'')] * 12)
+        self.assertEqual((rc, attempts, waits), (1, 12, [18 * 60 - 14, 15 * 60 - 14]))
+        self.assertFalse(list(self.root.glob('raw/taoyuan/*.txt.gz')))
+        records = self.records()
+        self.assertEqual(sum(r['event'] == 'flight_recovery_attempt' for r in records), 2)
+        self.assertEqual(sum(r['event'] == 'collection_failed' for r in records), 1)
+
+    def test_hourly_recovery_saves_real_time_at_45(self):
+        rc, attempts, waits = self.run_flight_recovery_cli([response(b'')] * 8 + [response()])
+        self.assertEqual((rc, attempts, waits), (0, 9, [18 * 60 - 14, 15 * 60 - 14]))
+        files = list(self.root.glob('raw/taoyuan/*.txt.gz'))
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].name.endswith('4500.txt.gz'))
+
+    def test_hourly_recovery_skips_past_slots_and_never_fetches_in_next_hour(self):
+        rc, attempts, waits = self.run_flight_recovery_cli([response(b'')] * 4, oversleep=16 * 60, minute=31)
+        self.assertEqual((rc, attempts, waits), (1, 4, [14 * 60 - 14]))
+        self.assertFalse(list(self.root.glob('raw/taoyuan/*.txt.gz')))
+        self.assertFalse(any(r['event'] == 'flight_recovery_attempt' for r in self.records()))
+
+    def test_hourly_recovery_does_not_wait_for_nonempty_or_malformed_data(self):
+        self.assertEqual(self.run_flight_recovery_cli([response()]), (0, 1, []))
+        self.assertEqual(self.run_flight_recovery_cli([response(b'<html>error</html>')] * 4), (1, 4, []))
+
     def test_content_length_mismatch_and_compression(self):
         with patch.object(common.OPENER,'open',return_value=response(headers={'Content-Length':'999'})) as network:
             with self.assertRaises(common.CollectionError):common.request_bytes(taoyuan.SOURCE_URL,common.RunLog('taoyuan'))
@@ -138,7 +189,7 @@ class CollectionTests(unittest.TestCase):
         self.clock.return_value = at
         old_snapshot = self.root / 'raw/taoyuan/a_flight_20261106_000700.txt'
         common.atomic_new(old_snapshot, FEED)
-        with patch.object(common.OPENER, 'open', return_value=response()), self.assertRaises(SystemExit) as exit:
+        with patch.object(common.OPENER, 'open', return_value=response()), patch.object(sys, 'argv', [taoyuan.__file__]), self.assertRaises(SystemExit) as exit:
             runpy.run_path(taoyuan.__file__, run_name='__main__')
         self.assertEqual(exit.exception.code, 0)
         fresh_snapshot = old_snapshot.with_name(f'a_flight_{at:%Y%m%d_%H%M%S}.txt.gz')

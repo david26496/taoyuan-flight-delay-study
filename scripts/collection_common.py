@@ -42,6 +42,12 @@ class CollectionError(Exception):
     pass
 
 
+class HTTPRequestError(CollectionError):
+    def __init__(self, status, error):
+        super().__init__(f"HTTP request failed: status={status}, error={error}")
+        self.status = status
+
+
 class WindowClosed(CollectionError):
     pass
 
@@ -66,10 +72,12 @@ def atomic_new(path, body):
         os.unlink(temporary)
 
 
-def save_snapshot(source, prefix, extension, body, *, enforce_window=True):
+def save_snapshot(source, prefix, extension, body, *, enforce_window=True, required_hour=None):
     # Wait for an actual new second rather than inventing a filename timestamp.
     for _ in range(4):
         at = now()
+        if required_hour is not None and at.replace(minute=0, second=0, microsecond=0) != required_hour:
+            raise CollectionError("same-hour flight recovery expired before save")
         if enforce_window:
             check_window()
         path = ROOT / "raw" / source / f"{prefix}_{at:%Y%m%d_%H%M%S}.{extension}"
@@ -176,7 +184,7 @@ def request_bytes(url, log, *, data=None, headers=None, sensitive=False, enforce
         if not retryable or attempt == MAX_ATTEMPTS:
             if validation_failed:
                 raise CollectionError(error)
-            raise CollectionError(f"HTTP request failed: status={status}, error={error}")
+            raise HTTPRequestError(status, error)
         delay = 2 ** attempt  # 2, 4, 8 seconds; no unbounded retry
         retry_after = normalized.get("retry-after", "")
         if retry_after.isdigit():

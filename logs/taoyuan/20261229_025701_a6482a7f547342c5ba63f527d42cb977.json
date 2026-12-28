@@ -1,0 +1,1 @@
+{"collected_at": "2026-12-29T02:57:01.234473+08:00", "event": "collection_complete", "github_run_attempt": "1", "github_run_id": "52363181637", "run_id": "acffb21e1db14bf2b3c49a91c8656720", "snapshots": ["raw/taoyuan/a_flight_20261229_025701.txt.gz"], "source": "taoyuan", "trigger_source": "schedule"}

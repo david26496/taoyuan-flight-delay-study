@@ -4,6 +4,7 @@ from datetime import timedelta, date
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -29,19 +30,20 @@ class Audit:
         self.events = []
         self.files = []
         self.errors = []
+        self.warnings = []
     def emit(self, event, **fields):
         self.events.append(dict(event=event, collection_timestamp=now().isoformat(), **fields))
     def finish(self, success):
         record = dict(event='collection_complete' if success else 'collection_failed',
                       success=success, collection_timestamp=self.at.isoformat(), timezone='Asia/Taipei',
                       source='TAOYUAN_FLIGHTFORECAST', page_url=PAGE, index_url=INDEX,
-                      run_id=self.id, github_run_id=__import__('os').getenv('GITHUB_RUN_ID'),
-                      github_run_attempt=__import__('os').getenv('GITHUB_RUN_ATTEMPT'),
-                      trigger_source=__import__('os').getenv('COLLECTION_TRIGGER','local'),
+                      run_id=self.id, github_run_id=os.getenv('GITHUB_RUN_ID'),
+                      github_run_attempt=os.getenv('GITHUB_RUN_ATTEMPT'),
+                      trigger_source=os.getenv('COLLECTION_TRIGGER','local'),
                       saved=sum(f['result']=='saved' for f in self.files),
                       unchanged=sum(f['result']=='unchanged' for f in self.files),
                       historical_cached=sum(f['result']=='historical_cached' for f in self.files),
-                      files=self.files, errors=self.errors, requests=self.events)
+                      files=self.files, errors=self.errors, warnings=self.warnings, requests=self.events)
         path = self.root / LOGS / f'{self.at:%Y%m%d_%H%M%S}_{self.id}.json'
         atomic_new(path, (json.dumps(record,ensure_ascii=False,sort_keys=True)+'\n').encode())
         print(json.dumps({k:v for k,v in record.items() if k not in ('files','requests')},ensure_ascii=False))
@@ -67,6 +69,27 @@ def links(body):
                 item={'url':url[:-3]+ext,'date':report_date.isoformat(),'variant':variant,'format':ext}
                 if item['url'] not in seen:result.append(item);seen.add(item['url'])
     return result
+
+def warn_if_stale_index(audit, items, today):
+    today_iso = today.isoformat()
+    dates = {item['date'] for item in items}
+    if today_iso in dates:
+        return
+    latest = max(dates)
+    # A previously archived current-day workbook proves its date was listed,
+    # even if the regressed index now lists another (including a future) date.
+    current_dir = audit.root / RAW / today_iso
+    had_current = any(path.is_file() and path.suffix in {'.xls', '.ods'}
+                      for path in current_dir.glob('*/*'))
+    if latest >= today_iso and not had_current:
+        return
+    warning = dict(code='stale_forecast_index', expected_date=today_iso, latest_listed_date=latest)
+    audit.warnings.append(warning)
+    audit.emit('stale_forecast_index', expected_date=today_iso, latest_listed_date=latest)
+    if os.getenv('GITHUB_ACTIONS') == 'true':
+        print(f'::warning title=Stale Taoyuan forecast index::'
+              f'No entries for {today_iso}; latest listed date is {latest}.')
+
 
 def validate(body, headers, item):
     reject_empty_or_html(body,headers)
@@ -127,7 +150,8 @@ def main(argv=None):
         digest=hashlib.sha256(body).hexdigest()
         audit.emit('index_saved',raw_file_path=(RAW/'index'/f'{digest}.json').as_posix(),sha256=digest,
                    result=publish(audit.root,RAW/'index'/f'{digest}.json',body))
-        today=now().date()
+        today=audit.at.date()
+        warn_if_stale_index(audit, items, today)
         for item in items:
             if args.current_only and item['date']<today.isoformat():continue
             folder=RAW/item['date']/item['variant'];stem=Path(urlsplit(item['url']).path).stem

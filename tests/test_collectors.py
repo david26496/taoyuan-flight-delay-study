@@ -35,6 +35,18 @@ def response(body=FEED, status=200, headers=None):
     return result
 
 
+def http_error(status):
+    return urllib.error.HTTPError(taoyuan.SOURCE_URL, status, 'error', {}, io.BytesIO(b'error'))
+
+
+def forecast_index(initial_date, update_date):
+    prefix = 'https://www.taoyuan-airport.com/uploads/fos/'
+    return json.dumps({
+        'original': [{'path': f'{prefix}{initial_date}.xls', 'extname': 'xls'}],
+        'updates': [{'path': f'{prefix}{update_date}_update.xls', 'extname': 'xls'}],
+    }).encode()
+
+
 class CollectionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -177,6 +189,48 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(self.run_flight_recovery_cli([response()]), (0, 1, []))
         self.assertEqual(self.run_flight_recovery_cli([response(b'<html>error</html>')] * 4), (1, 4, []))
 
+    def test_520_recovers_at_30_and_preserves_original_bytes(self):
+        self.assertEqual(self.run_flight_recovery_cli([http_error(520), response()]),
+                         (0, 2, [18 * 60]))
+        files = list(self.root.glob('raw/taoyuan/*.txt.gz'))
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].name.endswith('3000.txt.gz'))
+        self.assertEqual(gzip.decompress(files[0].read_bytes()), FEED)
+
+    def test_520_then_empty_recovers_at_45(self):
+        responses = [http_error(520)] + [response(b'')] * 4 + [response()]
+        self.assertEqual(self.run_flight_recovery_cli(responses),
+                         (0, 6, [18 * 60, 15 * 60 - 14]))
+        self.assertEqual(len(list(self.root.glob('raw/taoyuan/*4500.txt.gz'))), 1)
+
+    def test_520_exhausts_both_slots_without_writing_snapshot(self):
+        self.assertEqual(self.run_flight_recovery_cli([http_error(520) for _ in range(3)]),
+                         (1, 3, [18 * 60, 15 * 60]))
+        self.assertFalse(list(self.root.glob('raw/taoyuan/*.txt.gz')))
+        self.assertEqual(sum(r['event'] == 'collection_failed' for r in self.records()), 1)
+
+    def test_520_wait_does_not_fetch_in_the_next_hour(self):
+        self.assertEqual(self.run_flight_recovery_cli([http_error(520)], oversleep=16 * 60, minute=31),
+                         (1, 1, [14 * 60]))
+        self.assertFalse(list(self.root.glob('raw/taoyuan/*.txt.gz')))
+
+    def test_permanent_or_other_http_errors_do_not_wait_for_hourly_recovery(self):
+        self.assertEqual(self.run_flight_recovery_cli([http_error(404)]), (1, 1, []))
+        self.assertEqual(self.run_flight_recovery_cli([http_error(503) for _ in range(4)]), (1, 4, []))
+
+    def test_snapshot_collision_cannot_spill_into_next_hour(self):
+        at = AT.replace(minute=59, second=59)
+        self.clock.return_value = at
+        existing = self.root / f'raw/taoyuan/a_flight_{at:%Y%m%d_%H%M%S}.txt.gz'
+        common.atomic_new(existing, b'original')
+        with patch.object(common.time, 'sleep', side_effect=lambda _: setattr(
+                self.clock, 'return_value', at + timedelta(seconds=2))):
+            with self.assertRaisesRegex(common.CollectionError, 'expired before save'):
+                common.save_snapshot('taoyuan', 'a_flight', 'txt.gz', FEED,
+                                     enforce_window=False, required_hour=at.replace(minute=0, second=0))
+        self.assertEqual(list(existing.parent.iterdir()), [existing])
+        self.assertEqual(existing.read_bytes(), b'original')
+
     def test_content_length_mismatch_and_compression(self):
         with patch.object(common.OPENER,'open',return_value=response(headers={'Content-Length':'999'})) as network:
             with self.assertRaises(common.CollectionError):common.request_bytes(taoyuan.SOURCE_URL,common.RunLog('taoyuan'))
@@ -211,6 +265,43 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual([p.read_bytes() for p in report_dir.iterdir()], [report])
         audit = next((self.root / 'logs/taoyuan_forecast').glob('*.json'))
         self.assertTrue(json.loads(audit.read_text())['success'])
+
+    def run_forecast_index(self, body):
+        at = datetime(2026, 12, 17, 12, 12, tzinfo=common.TZ)
+        self.clock.return_value = at
+        with (patch.object(forecast, 'now', return_value=at),
+              patch.object(forecast, 'validate', return_value={}),
+              patch.dict('os.environ', {'GITHUB_ACTIONS': 'true'}),
+              patch.object(common.OPENER, 'open', side_effect=lambda req, **_: response(
+                  body if req.full_url == forecast.INDEX else b'forecast workbook'))):
+            self.assertEqual(forecast.main(['--output-root', str(self.root)]), 0)
+        return sorted(self.records(), key=lambda r: r['run_id'])
+
+    def test_forecast_stale_200_index_has_auditable_warning_and_keeps_raw(self):
+        body = forecast_index('2026_12_11', '2026_12_10')
+        audit, = self.run_forecast_index(body)
+        self.assertTrue(audit['success'])
+        self.assertEqual(audit['warnings'], [{'code': 'stale_forecast_index',
+            'expected_date': '2026-12-17', 'latest_listed_date': '2026-12-11'}])
+        self.assertTrue(any(e['event'] == 'stale_forecast_index' for e in audit['requests']))
+        self.assertIn('::warning title=Stale Taoyuan forecast index::', self.output.getvalue())
+        self.assertEqual(next((self.root / forecast.RAW / 'index').glob('*.json')).read_bytes(), body)
+
+    def test_forecast_warns_if_current_day_disappears_even_when_tomorrow_is_listed(self):
+        today = self.root / forecast.RAW / '2026-12-17' / 'initial' / 'verified.ods'
+        common.atomic_new(today, b'previously verified')
+        audit, = self.run_forecast_index(forecast_index('2026_12_18', '2026_12_16'))
+        self.assertEqual(audit['warnings'][0]['code'], 'stale_forecast_index')
+        self.assertEqual(today.read_bytes(), b'previously verified')
+
+    def test_forecast_unchanged_index_for_today_does_not_warn(self):
+        body = forecast_index('2026_12_17', '2026_12_17')
+        self.run_forecast_index(body)
+        audits = self.run_forecast_index(body)
+        self.assertEqual(len(audits), 2)
+        self.assertTrue(all(a['warnings'] == [] for a in audits))
+        self.assertNotIn('::warning', self.output.getvalue())
+        self.assertEqual(sorted(a['saved'] for a in audits), [0, 4])
 
     def test_tdx_missing_secrets_fails_without_network(self):
         with patch.dict('os.environ',{},clear=True),patch.object(common.OPENER,'open') as network:

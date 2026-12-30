@@ -7,7 +7,7 @@ import sys
 import time
 import collection_common as common
 from collection_common import (
-    CollectionError, reject_empty_or_html,
+    CollectionError, HTTPRequestError, reject_empty_or_html,
     request_bytes, run_collector, save_snapshot,
 )
 
@@ -27,11 +27,19 @@ def fetch(log):
     return request_bytes(SOURCE_URL, log, enforce_window=False, validator=validate)[0]
 
 
+def can_recover(error):
+    # Only the observed 520 failure joins empty responses in flight recovery.
+    # Other non-200s and malformed bodies retain their existing handling.
+    return str(error) == "empty HTTP response" or (
+        isinstance(error, HTTPRequestError) and error.status == 520
+    )
+
+
 def with_hourly_recovery(log, hour):
     try:
         return fetch(log)
     except CollectionError as exc:
-        if str(exc) != "empty HTTP response":
+        if not can_recover(exc):
             raise
         last_error = exc
 
@@ -41,7 +49,7 @@ def with_hourly_recovery(log, hour):
         if delay <= 0:
             continue
         log.emit("flight_recovery_wait", retry_at=target.isoformat(),
-                 reason="empty HTTP response")
+                 reason=str(last_error))
         time.sleep(delay)
         started = common.now()
         if started.replace(minute=0, second=0, microsecond=0) != hour:
@@ -50,7 +58,7 @@ def with_hourly_recovery(log, hour):
         try:
             body = fetch(log)
         except CollectionError as exc:
-            if str(exc) != "empty HTTP response":
+            if not can_recover(exc):
                 raise
             last_error = exc
         else:
@@ -64,7 +72,8 @@ def collect(log, *, recover_empty=False):
     hour = common.now().replace(minute=0, second=0, microsecond=0) if recover_empty else None
     body = with_hourly_recovery(log, hour) if hour is not None else fetch(log)
     compressed = gzip.compress(body, mtime=0)
-    path, collected_at = save_snapshot("taoyuan", "a_flight", "txt.gz", compressed, enforce_window=False)
+    path, collected_at = save_snapshot("taoyuan", "a_flight", "txt.gz", compressed,
+                                       enforce_window=False, required_hour=hour)
     log.snapshots.append(path)
     log.emit("snapshot_saved", source_url=SOURCE_URL, http_status=200,
              collected_at=collected_at, path=path, response_size=len(body),
@@ -76,7 +85,7 @@ def collect(log, *, recover_empty=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--recover-empty", action="store_true",
-                        help="Retry an exhausted empty response at :30 and :45 in the same hour")
+                        help="Retry exhausted empty responses or HTTP 520 at :30 and :45 in the same hour")
     args = parser.parse_args()
     sys.exit(run_collector("taoyuan", lambda log: collect(log, recover_empty=args.recover_empty),
                            enforce_window=False))
